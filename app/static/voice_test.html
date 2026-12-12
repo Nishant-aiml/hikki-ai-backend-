@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Voice Call Test (dev only)</title>
+<style>
+  body { font-family: -apple-system, system-ui, sans-serif; background: #111; color: #eee; margin: 0; padding: 16px; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .warn { color: #f5a623; font-size: 13px; margin-bottom: 16px; }
+  label { display: block; font-size: 13px; color: #aaa; margin-top: 10px; }
+  input { width: 100%; box-sizing: border-box; padding: 8px; margin-top: 4px; border-radius: 6px; border: 1px solid #444; background: #1c1c1c; color: #eee; font-size: 14px; }
+  button { margin-top: 14px; padding: 12px 18px; border-radius: 8px; border: none; font-size: 15px; font-weight: 600; cursor: pointer; }
+  #connectBtn { background: #2ecc71; color: #062; }
+  #disconnectBtn { background: #e74c3c; color: #fff; }
+  #status { margin-top: 14px; font-size: 13px; padding: 8px; border-radius: 6px; background: #1c1c1c; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #555; margin-right: 6px; }
+  .dot.live { background: #2ecc71; }
+  .dot.speaking { background: #3498db; }
+  #log { margin-top: 14px; height: 260px; overflow-y: auto; background: #000; border-radius: 6px; padding: 8px; font-family: monospace; font-size: 12px; white-space: pre-wrap; }
+  .row { display: flex; gap: 8px; }
+  .row button { flex: 1; }
+</style>
+</head>
+<body>
+  <h1>Voice Call Test</h1>
+  <div class="warn">Dev/testing only — not a real UI. Uses your microphone; needs HTTPS (this page is served over HTTPS already) and mic permission.</div>
+
+  <label for="avatarId">Avatar ID</label>
+  <input id="avatarId" value="f3e46764-6e75-418c-9fa9-306ac777f380">
+
+  <label for="token">Token (leave blank if auth is open right now)</label>
+  <input id="token" placeholder="optional">
+
+  <div class="row">
+    <button id="connectBtn">Connect &amp; start talking</button>
+    <button id="calibrateBtn" disabled>Lock My Voice (2s)</button>
+    <button id="disconnectBtn" disabled>Disconnect</button>
+  </div>
+
+  <div id="status"><span class="dot" id="statusDot"></span><span id="statusText">Not connected</span> <span id="levelInfo" style="margin-left:10px;color:#888">Mic: -- dB</span></div>
+  <div id="log"></div>
+
+<script>
+const INPUT_RATE_TARGET = 16000;
+const OUTPUT_RATE = 24000;
+
+let ws = null;
+let captureCtx = null;
+let playbackCtx = null;
+let micStream = null;
+let processorNode = null;
+let nextPlayTime = 0;
+let activeSources = []; // every currently scheduled/playing AudioBufferSourceNode
+let resamplePos = 0;
+let resampleTail = 0;
+let hasResampleTail = false;
+
+// Interrupting is decided by the server (Silero VAD, app/voice/barge_in.py, 2026-12-05). The volume
+// rule that lived here stopped her on a keyboard click or a knock. This page only obeys the
+// server's {"type": "interrupted"} message.
+
+const logEl = document.getElementById('log');
+const statusDot = document.getElementById('statusDot');
+const statusText = document.getElementById('statusText');
+const connectBtn = document.getElementById('connectBtn');
+const disconnectBtn = document.getElementById('disconnectBtn');
+
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  logEl.textContent += `[${t}] ${msg}\n`;
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function setStatus(text, cls) {
+  statusText.textContent = text;
+  statusDot.className = 'dot' + (cls ? ' ' + cls : '');
+}
+
+function downsampleTo16k(float32, inputRate) {
+  if (inputRate === INPUT_RATE_TARGET) return float32;
+  const ratio = inputRate / INPUT_RATE_TARGET;
+  const src = new Float32Array(float32.length + (hasResampleTail ? 1 : 0));
+  let offset = 0;
+  if (hasResampleTail) {
+    src[0] = resampleTail;
+    offset = 1;
+  }
+  src.set(float32, offset);
+  const out = [];
+  let pos = resamplePos;
+  while (pos + 1 < src.length) {
+    const idx = Math.floor(pos);
+    const frac = pos - idx;
+    out.push(src[idx] * (1 - frac) + src[idx + 1] * frac);
+    pos += ratio;
+  }
+  resampleTail = src[src.length - 1];
+  hasResampleTail = true;
+  resamplePos = pos - (src.length - 1);
+  return new Float32Array(out);
+}
+
+function floatTo16BitPCM(float32) {
+  const buf = new ArrayBuffer(float32.length * 2);
+  const view = new DataView(buf);
+  for (let i = 0, offset = 0; i < float32.length; i++, offset += 2) {
+    const s = Math.max(-1, Math.min(1, float32[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return buf;
+}
+
+function playIncomingPCM(arrayBuffer) {
+  const int16 = new Int16Array(arrayBuffer);
+  const float32 = new Float32Array(int16.length);
+  for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768;
+
+  const audioBuffer = playbackCtx.createBuffer(1, float32.length, OUTPUT_RATE);
+  audioBuffer.copyToChannel(float32, 0);
+
+  const src = playbackCtx.createBufferSource();
+  src.buffer = audioBuffer;
+  src.connect(playbackCtx.destination);
+
+  const startAt = Math.max(playbackCtx.currentTime, nextPlayTime);
+  src.start(startAt);
+  nextPlayTime = startAt + audioBuffer.duration;
+
+  // Track every scheduled node (2026-09-27) — without this, stopPlayback() below has nothing
+  // to call .stop() on. This was the actual missing piece: this page could receive a barge-in
+  // signal just fine, it just had no mechanism to act on it, since each `src` used to be a
+  // throwaway local variable.
+  activeSources.push(src);
+
+  setStatus('Avatar speaking...', 'speaking');
+  src.onended = () => {
+    activeSources = activeSources.filter((s) => s !== src);
+    if (activeSources.length === 0 && ws && ws.readyState === WebSocket.OPEN) setStatus('Listening...', 'live');
+  };
+}
+
+// Ported from Book_AI_Reader_frontend's AudioPlayer.stopPlayback() — stop every node that's
+// scheduled or currently playing, then reset the scheduling clock so the NEXT reply's audio
+// starts fresh from "now" instead of continuing to chain off the interrupted one's timeline.
+function stopPlayback() {
+  for (const src of activeSources) {
+    try { src.stop(); } catch (_) { /* already stopped/ended */ }
+  }
+  activeSources = [];
+  nextPlayTime = 0;
+}
+
+async function connect() {
+  const avatarId = document.getElementById('avatarId').value.trim();
+  const token = document.getElementById('token').value.trim();
+  if (!avatarId) { alert('Enter an avatar id'); return; }
+
+  // Unlock AudioContext synchronously on user tap so mobile/desktop browsers allow playback.
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  try {
+    captureCtx = new AudioCtx({ sampleRate: INPUT_RATE_TARGET });
+  } catch (_) {
+    captureCtx = new AudioCtx();
+  }
+  playbackCtx = new AudioCtx({ sampleRate: OUTPUT_RATE });
+  resamplePos = 0;
+  resampleTail = 0;
+  hasResampleTail = false;
+  if (captureCtx.state === 'suspended') captureCtx.resume().catch(() => {});
+  if (playbackCtx.state === 'suspended') playbackCtx.resume().catch(() => {});
+  nextPlayTime = 0;
+
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  let url = `${scheme}://${location.host}/ws/voice/${avatarId}`;
+  if (token) url += `?token=${encodeURIComponent(token)}`;
+
+  log(`Connecting to ${url} ...`);
+  ws = new WebSocket(url);
+  ws.binaryType = 'arraybuffer';
+
+  ws.onopen = async () => {
+    log('WebSocket open.');
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
+      });
+    } catch (err) {
+      log('Microphone permission denied or unavailable: ' + err.message);
+      setStatus('Mic permission denied', '');
+      ws.close();
+      return;
+    }
+
+    nextPlayTime = 0;
+
+    const source = captureCtx.createMediaStreamSource(micStream);
+    // AudioWorkletNode, not the deprecated ScriptProcessorNode this used before — it runs on
+    // the audio thread, not the main thread, so page activity (UI updates, GC pauses) can't
+    // add jitter to capture. CAPTURE_CHUNK_SAMPLES=1024 (~21ms at 48kHz) instead of the old
+    // 4096-sample buffer (~85ms) directly cuts "waiting for the buffer to fill before we can
+    // even send it" latency by 4x. Loaded via a Blob URL so this stays a single self-contained
+    // test file, no second static route needed for a real production feature.
+    const chunkSamples = Math.max(256, Math.round(captureCtx.sampleRate * 0.032));
+    const workletCode = `
+      class CaptureProcessor extends AudioWorkletProcessor {
+        constructor() {
+          super();
+          this.chunkSize = ${chunkSamples};
+          this.buffer = new Float32Array(this.chunkSize);
+          this.writeIndex = 0;
+        }
+        process(inputs) {
+          const channel = inputs[0][0];
+          if (channel) {
+            for (let i = 0; i < channel.length; i++) {
+              this.buffer[this.writeIndex++] = channel[i];
+              if (this.writeIndex >= this.chunkSize) {
+                this.port.postMessage(this.buffer.slice(0));
+                this.writeIndex = 0;
+              }
+            }
+          }
+          return true;
+        }
+      }
+      registerProcessor('capture-processor', CaptureProcessor);
+    `;
+    const workletUrl = URL.createObjectURL(new Blob([workletCode], { type: 'application/javascript' }));
+    await captureCtx.audioWorklet.addModule(workletUrl);
+    processorNode = new AudioWorkletNode(captureCtx, 'capture-processor');
+
+    const muteGain = captureCtx.createGain();
+    muteGain.gain.value = 0; // capture-only: keeps the node in the render graph without echoing your own mic back to you
+
+    source.connect(processorNode);
+    processorNode.connect(muteGain);
+    muteGain.connect(captureCtx.destination);
+
+    let calActive = false;
+    let calSamples = [];
+    let gateDb = -46.0;
+    let gateHangover = 0;
+    let preRoll = [];
+    let ambientSamples = [];
+    const calBtn = document.getElementById('calibrateBtn');
+    const levelInfo = document.getElementById('levelInfo');
+    calBtn.disabled = false;
+    calBtn.onclick = () => {
+      if (!ws || ws.readyState !== WebSocket.OPEN || calActive) return;
+      calActive = true;
+      calSamples = [];
+      calBtn.textContent = 'Speak clearly (2s)...';
+      setTimeout(() => {
+        calActive = false;
+        calBtn.textContent = 'Lock My Voice (2s)';
+        if (calSamples.length && ws && ws.readyState === WebSocket.OPEN) {
+          calSamples.sort((a, b) => a - b);
+          const usualDb = calSamples[Math.floor(calSamples.length * 0.7)];
+          gateDb = Math.max(-46, Math.min(-34, usualDb - 14.0));
+          ws.send(JSON.stringify({ type: 'set_floor', usual_db: usualDb }));
+          log(`Calibrated voice floor: usual=${usualDb.toFixed(1)} dB, gate=${gateDb.toFixed(1)} dB`);
+        }
+      }, 2100);
+    };
+
+    processorNode.port.onmessage = (e) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+      const downsampled = downsampleTo16k(e.data, captureCtx.sampleRate);
+      if (!downsampled.length) return;
+      let sq = 0;
+      for (let i = 0; i < downsampled.length; i++) sq += downsampled[i] * downsampled[i];
+      const db = 10 * Math.log10((sq / Math.max(1, downsampled.length)) + 1e-12);
+      if (ambientSamples.length < 30 && db < -40) {
+        ambientSamples.push(db);
+        if (ambientSamples.length === 30) {
+          const sorted = [...ambientSamples].sort((a, b) => a - b);
+          const amb = sorted[Math.floor(sorted.length * 0.7)];
+          gateDb = Math.max(-48, Math.min(-38, amb + 4.5));
+        }
+      }
+      const pass = db >= gateDb;
+      if (calActive && db > -48) calSamples.push(db);
+      if (pass) {
+        if (gateHangover === 0 && preRoll.length) {
+          for (const pr of preRoll) ws.send(floatTo16BitPCM(pr));
+          preRoll = [];
+        }
+        gateHangover = 24;
+      } else {
+        if (gateHangover > 0) {
+          gateHangover--;
+        } else {
+          preRoll.push(downsampled);
+          if (preRoll.length > 10) preRoll.shift();
+        }
+      }
+      levelInfo.textContent = `Mic: ${db.toFixed(0)} dB · Gate: ${gateDb.toFixed(0)} dB${pass ? '' : ' (BG blocked)'}`;
+      if (!pass && gateHangover === 0) return;
+      const pcm16 = floatTo16BitPCM(downsampled);
+      ws.send(pcm16);
+    };
+
+    setStatus('Listening...', 'live');
+    connectBtn.disabled = true;
+    disconnectBtn.disabled = false;
+    log(`Mic capturing at ${captureCtx.sampleRate}Hz via AudioWorklet (${chunkSamples}-sample chunks), downsampled to ${INPUT_RATE_TARGET}Hz before sending. Speak now.`);
+  };
+
+  ws.onmessage = (event) => {
+    if (typeof event.data === 'string') {
+      try {
+        const msg = JSON.parse(event.data);
+        if (msg.type === 'transcript') {
+          log(`YOU: ${msg.user_text || '(none)'}`);
+          log(`AVATAR: ${msg.avatar_text || '(none)'}`);
+        } else if (msg.type === 'interrupted') {
+          log('You spoke over her — stopping playback');
+          stopPlayback();
+        } else {
+          log('Text frame: ' + event.data);
+        }
+      } catch {
+        log('Text frame (not JSON): ' + event.data);
+      }
+    } else {
+      playIncomingPCM(event.data);
+    }
+  };
+
+  ws.onerror = () => log('WebSocket error — check the server log if this happens immediately.');
+  ws.onclose = (e) => {
+    log(`WebSocket closed (code ${e.code}${e.reason ? ', ' + e.reason : ''}).`);
+    cleanup();
+  };
+}
+
+function cleanup() {
+  if (processorNode) { processorNode.disconnect(); processorNode = null; }
+  if (captureCtx) { captureCtx.close(); captureCtx = null; }
+  if (playbackCtx) { playbackCtx.close(); playbackCtx = null; }
+  if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+  connectBtn.disabled = false;
+  document.getElementById('calibrateBtn').disabled = true;
+  disconnectBtn.disabled = true;
+  setStatus('Not connected', '');
+
+  // Reset playback scheduling so a reconnect on the same page load starts clean.
+  activeSources = [];
+  nextPlayTime = 0;
+}
+
+function disconnect() {
+  if (ws) ws.close();
+}
+
+connectBtn.addEventListener('click', connect);
+disconnectBtn.addEventListener('click', disconnect);
+</script>
+</body>
+</html>

@@ -1,0 +1,52 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.venv314/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- Env / secrets ---
+.env
+*.local
+
+# --- OS / editor ---
+.DS_Store
+.vscode/
+.idea/
+
+# --- Logs ---
+*.log
+
+# --- Local image storage (IMAGE_STORAGE_BACKEND=local, see app/core/config.py) ---
+# Dev-only backend for image generation (Milestone 2) — plain files on disk, never committed.
+/var/media/
+/var/voice_debug/
+
+# --- Internal / confidential (contract terms, compliance notes — do not commit) ---
+CLAUDE.md
+CLAUDE_2.md
+requirements-dev.txt
+docs
+
+# --- Reference material from an existing external system — not part of this deliverable ---
+Hikki AI API.yaml
+docs/hikki-ai-api-reference.md
+
+# --- Local-only reference notes (not for the repo) ---
+COMMANDS.txt
+
+# --- Local review artifacts (not a deliverable) ---
+scripts/_probe_report.md
+scripts/_conversation_quality_report.md
+scripts/try_huggingface_chat.py
+scripts/try_runpod_chat.py
+scripts/try_private_chat.py
+scripts/_flux_probe_output.png
+scripts/_side_by_side*.png
+/research_notes/
+/reports/
+/var/greeting_cache/

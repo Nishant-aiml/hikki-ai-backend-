@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Chat + Image Test (dev only)</title>
+<style>
+  body { font-family: -apple-system, system-ui, sans-serif; background: #111; color: #eee; margin: 0; padding: 16px; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .warn { color: #f5a623; font-size: 13px; margin-bottom: 16px; }
+  label { display: block; font-size: 13px; color: #aaa; margin-top: 10px; }
+  input { width: 100%; box-sizing: border-box; padding: 8px; margin-top: 4px; border-radius: 6px; border: 1px solid #444; background: #1c1c1c; color: #eee; font-size: 14px; }
+  button { margin-top: 14px; padding: 10px 16px; border-radius: 8px; border: none; font-size: 14px; font-weight: 600; cursor: pointer; }
+  #startBtn { background: #2ecc71; color: #062; }
+  #sendBtn { background: #3498db; color: #fff; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  #status { margin-top: 14px; font-size: 13px; padding: 8px; border-radius: 6px; background: #1c1c1c; }
+  #chatLog { margin-top: 14px; height: 420px; overflow-y: auto; background: #000; border-radius: 6px; padding: 10px; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 80%; padding: 8px 12px; border-radius: 12px; font-size: 14px; line-height: 1.4; white-space: pre-wrap; }
+  .msg.user { align-self: flex-end; background: #2d5f8a; }
+  .msg.avatar { align-self: flex-start; background: #2a2a2a; }
+  .msg img { max-width: 100%; border-radius: 8px; margin-top: 6px; display: block; }
+  .loader-row { align-self: flex-start; display: flex; align-items: center; gap: 8px; background: #2a2a2a; padding: 8px 12px; border-radius: 12px; font-size: 13px; color: #aaa; }
+  .spinner { width: 14px; height: 14px; border: 2px solid #555; border-top-color: #3498db; border-radius: 50%; animation: spin 0.8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .row { display: flex; gap: 8px; }
+  .row input { flex: 1; }
+  .row button { flex: none; }
+  #meta { font-size: 11px; color: #666; margin-top: 4px; }
+  .privateBar { display: flex; align-items: center; gap: 10px; margin-top: 14px; padding: 10px; border-radius: 8px; background: #1c1c1c; border: 1px solid #444; }
+  .privateBar.active { border-color: #c0392b; background: #2a1414; }
+  .privateBar label { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 13px; color: #eee; cursor: pointer; }
+  .privateBar input[type=checkbox] { width: auto; margin: 0; }
+  #privateNote { font-size: 11px; color: #888; margin-left: auto; text-align: right; }
+  .msg.private { outline: 1px dashed #c0392b; }
+  #warmBtn { background: #8e44ad; color: #fff; padding: 6px 10px; font-size: 12px; margin: 0; }
+</style>
+</head>
+<body>
+  <h1>Chat + Image Generation Test</h1>
+  <div class="warn">Dev/testing only — not a real UI. Plain REST (POST/GET), not a WebSocket — matches how the mobile app actually integrates.</div>
+
+  <label for="avatarId">Avatar ID</label>
+  <input id="avatarId" placeholder="a real avatar id from GET /api/avatars">
+
+  <label for="token">Token (leave blank if AUTH_DISABLED_FOR_TESTING is on)</label>
+  <input id="token" placeholder="optional">
+
+  <button id="startBtn">Start / resume conversation</button>
+  <div id="status">Not started</div>
+
+  <div class="privateBar" id="privateBar">
+    <label><input type="checkbox" id="privateToggle"> Private mode</label>
+    <button id="warmBtn" disabled>Warm up (POST .../private-session)</button>
+    <span id="privateNote">off — messages persist normally</span>
+  </div>
+
+  <div id="chatLog"></div>
+
+  <div class="row" style="margin-top: 10px;">
+    <input id="messageInput" placeholder="Type a message... try 'send me a pic'" disabled>
+    <button id="sendBtn" disabled>Send</button>
+  </div>
+  <div id="meta"></div>
+
+<script>
+let conversationId = null;
+let statusPollTimer = null;
+let lastShownImageId = null;
+let sendStartedAt = null;
+
+const avatarIdEl = document.getElementById('avatarId');
+const tokenEl = document.getElementById('token');
+const startBtn = document.getElementById('startBtn');
+const statusEl = document.getElementById('status');
+const chatLog = document.getElementById('chatLog');
+const messageInput = document.getElementById('messageInput');
+const sendBtn = document.getElementById('sendBtn');
+const metaEl = document.getElementById('meta');
+const privateToggle = document.getElementById('privateToggle');
+const privateBar = document.getElementById('privateBar');
+const warmBtn = document.getElementById('warmBtn');
+const privateNoteEl = document.getElementById('privateNote');
+
+function authHeaders() {
+  const token = tokenEl.value.trim();
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = 'Bearer ' + token;
+  return headers;
+}
+
+function setStatus(text) {
+  statusEl.textContent = text;
+}
+
+function appendMessage(role, text, isPrivate) {
+  const div = document.createElement('div');
+  div.className = 'msg ' + role + (isPrivate ? ' private' : '');
+  div.textContent = text;
+  chatLog.appendChild(div);
+  chatLog.scrollTop = chatLog.scrollHeight;
+  return div;
+}
+
+function appendImage(base64, contentType) {
+  const div = document.createElement('div');
+  div.className = 'msg avatar';
+  const img = document.createElement('img');
+  img.src = `data:${contentType || 'image/png'};base64,${base64}`;
+  div.appendChild(img);
+  chatLog.appendChild(div);
+  chatLog.scrollTop = chatLog.scrollHeight;
+}
+
+let loaderEl = null;
+function showLoader(text) {
+  if (loaderEl) return;
+  loaderEl = document.createElement('div');
+  loaderEl.className = 'loader-row';
+  loaderEl.innerHTML = `<span class="spinner"></span><span>${text}</span>`;
+  chatLog.appendChild(loaderEl);
+  chatLog.scrollTop = chatLog.scrollHeight;
+}
+function hideLoader() {
+  if (loaderEl) { loaderEl.remove(); loaderEl = null; }
+}
+
+async function startConversation() {
+  const avatarId = avatarIdEl.value.trim();
+  if (!avatarId) { alert('Enter an avatar id'); return; }
+
+  setStatus('Starting conversation...');
+  const res = await fetch('/api/conversations', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({ avatar_id: avatarId }),
+  });
+  if (!res.ok) {
+    setStatus('Failed to start conversation: ' + res.status + ' ' + (await res.text()));
+    return;
+  }
+  const conversation = await res.json();
+  conversationId = conversation.id;
+  setStatus('Conversation ' + conversationId + ' (language: ' + conversation.language + ')');
+  messageInput.disabled = false;
+  sendBtn.disabled = false;
+  metaEl.textContent = '';
+  warmBtn.disabled = !privateToggle.checked;
+
+  // Start polling image-status right away — if a previous test left a generation pending
+  // (e.g. page was refreshed mid-wait), this picks it back up instead of staying silent.
+  pollImageStatus();
+}
+
+async function sendMessage() {
+  const content = messageInput.value.trim();
+  if (!content || !conversationId) return;
+
+  const isPrivate = privateToggle.checked;
+  sendStartedAt = new Date().toISOString();
+  appendMessage('user', content, isPrivate);
+  messageInput.value = '';
+  sendBtn.disabled = true;
+
+  try {
+    const body = { content };
+    if (isPrivate) body.private = true;
+
+    const res = await fetch(`/api/conversations/${conversationId}/messages`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      appendMessage('avatar', '[error ' + res.status + '] ' + (await res.text()));
+      return;
+    }
+    const data = await res.json();
+    appendMessage('avatar', data.message.content, isPrivate);
+    // `channel` is always null for a private turn (EphemeralMessage, never written to
+    // Postgres — see ChatTurnResult.channel in app/services/chat_service.py) — shown here so
+    // it's visible, not just asserted, that private turns really aren't tagged/stored like a
+    // normal "text" message.
+    metaEl.textContent = `tokens: ${data.token_usage.total_tokens} | push_to_pay: ${data.push_to_pay} | channel: ${data.message.channel} | private: ${isPrivate}`;
+
+    // 2026-10-03: private-mode image generation is now real (app/services/private_chat.py's
+    // pending_image/latest_image — never Postgres), so this polls after every turn, private or
+    // not. GET .../image-status itself checks private state first (see
+    // image_service.get_image_status) — a private image never shows up mixed with normal
+    // history, and it's gone the moment the session ends (DELETE .../private-session or its TTL),
+    // same discard guarantee as private text.
+    pollImageStatus();
+  } finally {
+    sendBtn.disabled = false;
+    messageInput.focus();
+  }
+}
+
+async function setPrivateMode(enabled) {
+  privateBar.classList.toggle('active', enabled);
+  warmBtn.disabled = !enabled || !conversationId;
+
+  if (!conversationId) {
+    privateNoteEl.textContent = enabled ? 'on — start a conversation first' : 'off — messages persist normally';
+    return;
+  }
+
+  if (enabled) {
+    privateNoteEl.textContent = 'on — nothing persists to Postgres, including generated images; all gone when this session ends';
+    // Fires the warm-up ping automatically the moment the toggle flips on — matches the real
+    // app's intended "entering private mode" trigger point, before the user has typed anything.
+    await warmPrivateSession();
+  } else {
+    privateNoteEl.textContent = 'off — messages persist normally';
+    // Matches what a normal (non-private) message already does server-side (clears any
+    // lingering private session automatically) — called explicitly here too so the DELETE
+    // endpoint itself gets exercised by this test page, not just the implicit clear.
+    try {
+      await fetch(`/api/conversations/${conversationId}/private-session`, { method: 'DELETE', headers: authHeaders() });
+    } catch (e) { /* best-effort for a test page */ }
+  }
+}
+
+async function warmPrivateSession() {
+  if (!conversationId) return;
+  const originalText = warmBtn.textContent;
+  warmBtn.textContent = 'Warming...';
+  warmBtn.disabled = true;
+  try {
+    const res = await fetch(`/api/conversations/${conversationId}/private-session`, { method: 'POST', headers: authHeaders() });
+    warmBtn.textContent = res.ok ? 'Warmed ✓ (re-warm)' : 'Warm-up failed';
+  } catch (e) {
+    warmBtn.textContent = 'Warm-up failed';
+  } finally {
+    warmBtn.disabled = !privateToggle.checked;
+    setTimeout(() => { warmBtn.textContent = originalText; }, 2500);
+  }
+}
+
+// Polls GET .../image-status (app/api/routes/conversations.py) — shows a loader while
+// pending=true, swaps it for the actual image inline once pending=false and a new message_id
+// shows up. Keeps its own poll loop alive across turns (cleared/restarted each call) so a
+// generation kicked off by one message is still tracked even after the user sends more
+// messages while waiting.
+async function pollImageStatus() {
+  if (statusPollTimer) clearTimeout(statusPollTimer);
+
+  const sinceParam = sendStartedAt ? '?since=' + encodeURIComponent(sendStartedAt) : '';
+  const res = await fetch(`/api/conversations/${conversationId}/image-status${sinceParam}`, {
+    headers: authHeaders(),
+  });
+  if (!res.ok) return; // silently stop polling on an error — not the focus of this test page
+
+  const data = await res.json();
+
+  if (data.pending) {
+    showLoader('Generating image... (' + (data.prompt || '').slice(0, 60) + ')');
+    statusPollTimer = setTimeout(pollImageStatus, 3000);
+    return;
+  }
+
+  hideLoader();
+  if (data.message_id && data.message_id !== lastShownImageId && data.image_base64) {
+    lastShownImageId = data.message_id;
+    appendImage(data.image_base64, data.image_content_type);
+  }
+}
+
+startBtn.addEventListener('click', startConversation);
+sendBtn.addEventListener('click', sendMessage);
+messageInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendMessage(); });
+privateToggle.addEventListener('change', () => setPrivateMode(privateToggle.checked));
+warmBtn.addEventListener('click', warmPrivateSession);
+</script>
+</body>
+</html>
